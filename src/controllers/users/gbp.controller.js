@@ -7,7 +7,7 @@ import {
   buildGbpAuthUrl,
   disconnectGbp,
   exchangeGbpCode,
-  fetchAndStoreAccountsAndLocations,
+  fetchAndStoreAccountsAndLocationsGuarded,
   getConnectionForUser,
   GbpApiError,
   GbpAuthError,
@@ -15,6 +15,11 @@ import {
   saveConnectionTokens,
   syncReviewsForUser,
 } from "../../services/googleBusiness.service.js";
+import {
+  normalizeAutoReplySettings,
+  processAutoReplyForConnection,
+  serializeAutoReply,
+} from "../../services/gbpAutoReply.service.js";
 
 function handleGbpError(res, err) {
   console.error("GBP error:", err.message, err.googleError || "");
@@ -28,7 +33,12 @@ function handleGbpError(res, err) {
 
 function connectionPayload(connection) {
   if (!connection) {
-    return { connected: false, locations: [], selectedLocationResourceName: "" };
+    return {
+      connected: false,
+      locations: [],
+      selectedLocationResourceName: "",
+      autoReply: serializeAutoReply(null),
+    };
   }
   return {
     connected: connection.status === "active",
@@ -38,6 +48,7 @@ function connectionPayload(connection) {
     lastSyncAt: connection.lastSyncAt,
     connectedAt: connection.connectedAt,
     lastError: connection.lastError || "",
+    autoReply: serializeAutoReply(connection),
   };
 }
 
@@ -103,7 +114,7 @@ export const oauthCallback = async (req, res) => {
     await saveConnectionTokens(decoded.id, tokens);
 
     try {
-      await fetchAndStoreAccountsAndLocations(decoded.id);
+      await fetchAndStoreAccountsAndLocationsGuarded(decoded.id);
     } catch (locErr) {
       console.error("GBP location fetch after OAuth:", locErr.message);
       // Keep the OAuth connection; show actionable error on the dashboard
@@ -142,7 +153,7 @@ export const getStatus = async (req, res) => {
 // POST /api/gbp/refresh-locations
 export const refreshLocations = async (req, res) => {
   try {
-    const connection = await fetchAndStoreAccountsAndLocations(req.user._id);
+    const connection = await fetchAndStoreAccountsAndLocationsGuarded(req.user._id);
     res.json({
       success: true,
       message: connection.locations?.length
@@ -338,6 +349,90 @@ export const disconnect = async (req, res) => {
   try {
     await disconnectGbp(req.user._id);
     res.json({ success: true, message: "Google Business Profile disconnected." });
+  } catch (err) {
+    handleGbpError(res, err);
+  }
+};
+
+// GET /api/gbp/auto-reply
+export const getAutoReplySettings = async (req, res) => {
+  try {
+    const connection = await getConnectionForUser(req.user._id);
+    if (!connection) {
+      return res.status(400).json({
+        success: false,
+        message: "Connect Google Business Profile first.",
+      });
+    }
+    res.json({ success: true, autoReply: serializeAutoReply(connection) });
+  } catch (err) {
+    handleGbpError(res, err);
+  }
+};
+
+// PUT /api/gbp/auto-reply
+export const updateAutoReplySettings = async (req, res) => {
+  try {
+    const connection = await getConnectionForUser(req.user._id);
+    if (!connection) {
+      return res.status(400).json({
+        success: false,
+        message: "Connect Google Business Profile first.",
+      });
+    }
+
+    const next = normalizeAutoReplySettings({
+      enabled: req.body?.enabled,
+      minStars: req.body?.minStars,
+      maxStars: req.body?.maxStars,
+      delayMinutes: req.body?.delayMinutes,
+    });
+
+    connection.autoReply = {
+      ...(connection.autoReply?.toObject?.() || connection.autoReply || {}),
+      ...next,
+    };
+    await connection.save();
+
+    res.json({
+      success: true,
+      message: next.enabled ? "Auto-reply enabled." : "Auto-reply settings saved.",
+      autoReply: serializeAutoReply(connection),
+    });
+  } catch (err) {
+    handleGbpError(res, err);
+  }
+};
+
+// POST /api/gbp/auto-reply/run — process matching unreplied reviews now
+export const runAutoReplyNow = async (req, res) => {
+  try {
+    const connection = await getConnectionForUser(req.user._id);
+    if (!connection) {
+      return res.status(400).json({
+        success: false,
+        message: "Connect Google Business Profile first.",
+      });
+    }
+    if (!connection.autoReply?.enabled) {
+      return res.status(400).json({
+        success: false,
+        message: "Enable auto-reply before running it.",
+      });
+    }
+
+    const result = await processAutoReplyForConnection(connection, { syncFirst: true });
+    const fresh = await getConnectionForUser(req.user._id);
+    res.json({
+      success: true,
+      message:
+        result.error ||
+        (result.posted
+          ? `Posted ${result.posted} auto-repl${result.posted === 1 ? "y" : "ies"}.`
+          : "No matching unreplied reviews to auto-reply yet."),
+      ...result,
+      autoReply: serializeAutoReply(fresh),
+    });
   } catch (err) {
     handleGbpError(res, err);
   }

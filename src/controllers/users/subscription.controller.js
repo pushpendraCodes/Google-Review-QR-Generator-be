@@ -23,7 +23,6 @@ import {
     getLemonOrder,
     findLemonOrdersByEmail,
     getLemonVariantId,
-    getLemonSeatVariantId,
     getPlanFromVariantId,
     isLemonSqueezyConfigured,
 } from "../../services/lemonSqueezy.service.js";
@@ -282,59 +281,21 @@ export const createSeatCheckout = async (req, res) => {
         const { seats, amount } = quote;
         const label = `${seats} extra team seat${seats === 1 ? "" : "s"}`;
 
-        if (currency === "INR") {
-            const rpOrder = await razorpay.orders.create({
-                amount,
-                currency: "INR",
-                receipt: `seat_${userId.toString().slice(-6)}_${Date.now()}`,
-                notes: { kind: "seats", seats: String(seats) },
-            });
-            await Transaction.create({
-                user: userId,
-                plan: "agency",
-                kind: "seats",
-                seats,
-                amount,
-                originalAmount: amount,
-                billingCycle: "monthly",
-                paymentProvider: "razorpay",
-                currency: "INR",
-                razorpayOrderId: rpOrder.id,
-                idempotencyKey: `seats_${userId}_${rpOrder.id}`,
-                status: "pending",
-            });
-            return res.json({
-                provider: "razorpay",
-                razorpayOrderId: rpOrder.id,
-                amount,
-                currency: "INR",
-                keyId: (process.env.RAZORPAY_KEY_ID || "").trim(),
-                seats,
-                label,
-            });
+        // Website uses Razorpay for both INR and USD. Lemon seat checkout remains
+        // available via create-lemon-checkout for mobile until that migrates.
+        if (currency !== "INR" && currency !== "USD") {
+            return res.status(400).json({ message: "Unsupported checkout currency." });
+        }
+        if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+            return res.status(503).json({ message: "Payments are not configured yet. Please contact support." });
         }
 
-        if (!isLemonSqueezyConfigured()) {
-            return res.status(503).json({ message: "International payments are not configured yet. Please contact support." });
-        }
-        const variantId = getLemonSeatVariantId();
-        if (!variantId) {
-            return res.status(503).json({ message: "No Lemon Squeezy variant configured for extra seats." });
-        }
-
-        const { checkoutId, checkoutUrl } = await createLemonCheckout({
-            variantId,
-            userEmail: user.email,
-            userId,
-            plan: "agency",
-            billingCycle: "monthly",
-            customPrice: amount,
-            custom: { kind: "seats", seats: String(seats) },
-            productName: `Extra team seats (${seats})`,
-            productDescription: `${label} until your Agency plan renews (${quote.days} day${quote.days === 1 ? "" : "s"}).`,
-            redirectPath: "/dashboard/team?seats=success&order_id=[order_id]",
+        const rpOrder = await razorpay.orders.create({
+            amount,
+            currency,
+            receipt: `seat_${userId.toString().slice(-6)}_${Date.now()}`,
+            notes: { kind: "seats", seats: String(seats) },
         });
-
         await Transaction.create({
             user: userId,
             plan: "agency",
@@ -343,16 +304,21 @@ export const createSeatCheckout = async (req, res) => {
             amount,
             originalAmount: amount,
             billingCycle: "monthly",
-            paymentProvider: "lemon_squeezy",
-            currency: "USD",
-            razorpayOrderId: `lemon_${checkoutId}`,
-            lemonSqueezyCheckoutId: String(checkoutId),
-            lemonCheckoutUrl: checkoutUrl,
-            idempotencyKey: `ls_seats_${userId}_${checkoutId}`,
+            paymentProvider: "razorpay",
+            currency,
+            razorpayOrderId: rpOrder.id,
+            idempotencyKey: `seats_${userId}_${rpOrder.id}`,
             status: "pending",
         });
-
-        res.json({ provider: "lemon_squeezy", checkoutId, checkoutUrl, amount, currency: "USD", seats, label });
+        return res.json({
+            provider: "razorpay",
+            razorpayOrderId: rpOrder.id,
+            amount,
+            currency,
+            keyId: (process.env.RAZORPAY_KEY_ID || "").trim(),
+            seats,
+            label,
+        });
     } catch (err) {
         console.error("Create seat checkout error:", err?.response?.data || err);
         res.status(500).json({ message: err?.response?.data?.errors?.[0]?.detail || err.message });
@@ -390,13 +356,15 @@ export const getPricingRegion = async (req, res) => {
             currency,
             country,
             lemonSqueezyEnabled: isLemonSqueezyConfigured(),
+            // Website checkout uses Razorpay for INR + USD; Lemon remains for mobile.
+            razorpayEnabled: Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET),
         });
     } catch (err) {
         res.status(500).json({ message: err.message });
     }
 };
 
-// ─── Create Razorpay order (India / INR) ─────────────────────────────────────
+// ─── Create Razorpay order (INR or USD) ──────────────────────────────────────
 // POST /api/subscription/create-order
 export const createOrder = async (req, res) => {
     try {
@@ -405,11 +373,12 @@ export const createOrder = async (req, res) => {
         if (validationError) return res.status(400).json({ message: validationError });
 
         const currency = resolveCheckoutCurrency(req, requestedCurrency);
-        if (currency !== "INR") {
-            return res.status(400).json({
-                message: "USD checkout uses Lemon Squeezy. Switch currency or use create-lemon-checkout.",
-                useLemonSqueezy: true,
-            });
+        if (currency !== "INR" && currency !== "USD") {
+            return res.status(400).json({ message: "Unsupported checkout currency." });
+        }
+
+        if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+            return res.status(503).json({ message: "Payments are not configured yet. Please contact support." });
         }
 
         const userId = req.user._id;
@@ -418,7 +387,8 @@ export const createOrder = async (req, res) => {
         if (duplicateError) return res.status(400).json({ message: duplicateError });
 
         const seats = seatsForPlanPurchase(user, plan);
-        const originalAmount = PLAN_PRICES[plan][billingCycle] + seatRenewalAmount(seats, billingCycle, "INR");
+        const priceTable = currency === "USD" ? PLAN_PRICES_USD : PLAN_PRICES;
+        const originalAmount = priceTable[plan][billingCycle] + seatRenewalAmount(seats, billingCycle, currency);
         const amount = originalAmount;
 
         const pendingTx = await Transaction.findOne({
@@ -438,6 +408,7 @@ export const createOrder = async (req, res) => {
                 pendingTx.amount === amount &&
                 pendingTx.plan === plan &&
                 pendingTx.billingCycle === billingCycle &&
+                pendingTx.currency === currency &&
                 pendingTx.razorpayOrderId
             ) {
                 try {
@@ -453,7 +424,7 @@ export const createOrder = async (req, res) => {
                     provider: "razorpay",
                     razorpayOrderId: pendingTx.razorpayOrderId,
                     amount: pendingTx.amount,
-                    currency: "INR",
+                    currency,
                     keyId: (process.env.RAZORPAY_KEY_ID || "").trim(),
                     resumed: true,
                 });
@@ -467,7 +438,7 @@ export const createOrder = async (req, res) => {
         const receipt = `rcpt_${userId.toString().slice(-6)}_${Date.now()}`;
         const rpOrder = await razorpay.orders.create({
             amount,
-            currency: "INR",
+            currency,
             receipt,
         });
 
@@ -480,7 +451,7 @@ export const createOrder = async (req, res) => {
             originalAmount,
             billingCycle,
             paymentProvider: "razorpay",
-            currency: "INR",
+            currency,
             razorpayOrderId: rpOrder.id,
             idempotencyKey,
             status: "pending",
@@ -490,7 +461,7 @@ export const createOrder = async (req, res) => {
             provider: "razorpay",
             razorpayOrderId: rpOrder.id,
             amount,
-            currency: "INR",
+            currency,
             keyId: (process.env.RAZORPAY_KEY_ID || "").trim(),
         });
     } catch (err) {
@@ -509,7 +480,7 @@ export const createLemonCheckoutHandler = async (req, res) => {
             });
         }
 
-        const { plan, billingCycle = "monthly", currency: requestedCurrency } = req.body;
+        const { plan, billingCycle = "monthly", currency: requestedCurrency, client } = req.body;
         const validationError = assertValidPlanRequest(plan, billingCycle);
         if (validationError) return res.status(400).json({ message: validationError });
 
@@ -533,6 +504,12 @@ export const createLemonCheckoutHandler = async (req, res) => {
             });
         }
 
+        // Mobile app deep-link return (scheme registered in Expo app.json).
+        const mobileRedirectUrl =
+            client === "mobile"
+                ? "getreviewqr://plans?payment=success&order_id=[order_id]"
+                : undefined;
+
         const pendingTx = await Transaction.findOne({
             user: userId,
             status: "pending",
@@ -552,10 +529,12 @@ export const createLemonCheckoutHandler = async (req, res) => {
                 pendingTx.lemonSqueezyCheckoutId &&
                 pendingTx.plan === plan &&
                 pendingTx.billingCycle === billingCycle &&
-                pendingTx.amount === expectedAmount
+                pendingTx.amount === expectedAmount &&
+                // Don't resume a web checkout when the mobile app needs a deep-link return URL.
+                (!mobileRedirectUrl || !!pendingTx.lemonCheckoutUrl)
             ) {
                 const checkoutUrl = pendingTx.lemonCheckoutUrl;
-                if (checkoutUrl) {
+                if (checkoutUrl && !mobileRedirectUrl) {
                     return res.json({
                         provider: "lemon_squeezy",
                         checkoutId: pendingTx.lemonSqueezyCheckoutId,
@@ -584,6 +563,7 @@ export const createLemonCheckoutHandler = async (req, res) => {
             // Always charge the admin-configured price, whatever the variant is set to in Lemon.
             customPrice: originalAmount,
             custom: plan === "agency" ? { seats: String(seats) } : undefined,
+            ...(mobileRedirectUrl ? { redirectUrl: mobileRedirectUrl } : {}),
         });
 
         const idempotencyKey = `ls_${userId}_${plan}_${billingCycle}_${checkoutId}`;

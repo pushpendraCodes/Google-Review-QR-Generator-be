@@ -75,7 +75,13 @@ export const verifyEmail = async (req, res) => {
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
-    res.json({ accessToken, user: await serializeUser(user), firstLogin: user.firstLogin, success: true });
+    res.json({
+      accessToken,
+      refreshToken,
+      user: await serializeUser(user),
+      firstLogin: user.firstLogin,
+      success: true,
+    });
 
     // Send welcome email (fire-and-forget)
     sendWelcomeEmail(user.email, user.name).catch((err) =>
@@ -114,7 +120,13 @@ export const login = async (req, res) => {
       maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
     });
 
-    res.json({ accessToken, success: true, user: await serializeUser(user), firstLogin: user.firstLogin });
+    res.json({
+      accessToken,
+      refreshToken,
+      success: true,
+      user: await serializeUser(user),
+      firstLogin: user.firstLogin,
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -189,7 +201,11 @@ export const refreshAccessToken = async (req, res) => {
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
 
-    res.json({ accessToken, user: await serializeUser(user) });
+    res.json({
+      accessToken,
+      refreshToken: newRefreshToken,
+      user: await serializeUser(user),
+    });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

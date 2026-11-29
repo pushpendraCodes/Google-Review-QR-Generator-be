@@ -57,9 +57,14 @@ export const createLemonCheckout = async ({
     productName,
     productDescription,
     redirectPath = "/pricing?payment=success&order_id=[order_id]",
+    /** Absolute redirect (e.g. mobile deep link). Overrides FRONTEND_URL + redirectPath when set. */
+    redirectUrl,
 }) => {
     const storeId = process.env.LEMON_SQUEEZY_STORE_ID;
     const frontendUrl = process.env.FRONTEND_URL || "http://localhost:3000";
+    const resolvedRedirect =
+        redirectUrl ||
+        `${frontendUrl}${redirectPath.startsWith("/") ? redirectPath : `/${redirectPath}`}`;
 
     const { data } = await axios.post(
         `${LS_API}/checkouts`,
@@ -83,7 +88,7 @@ export const createLemonCheckout = async ({
                         },
                     },
                     product_options: {
-                        redirect_url: `${frontendUrl}${redirectPath}`,
+                        redirect_url: resolvedRedirect,
                         enabled_variants: [Number(variantId)],
                         ...(productName ? { name: productName } : {}),
                         ...(productDescription ? { description: productDescription } : {}),

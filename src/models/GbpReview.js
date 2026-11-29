@@ -24,6 +24,8 @@ const gbpReviewSchema = new mongoose.Schema(
       enum: ["replied", "unreplied"],
       default: "unreplied",
     },
+    autoReplied: { type: Boolean, default: false },
+    autoRepliedAt: { type: Date, default: null },
     lastSyncedAt: { type: Date, default: Date.now },
   },
   { timestamps: true }

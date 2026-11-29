@@ -98,51 +98,113 @@ export class GbpApiError extends Error {
   }
 }
 
-async function gbpRequest(client, config) {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function retryAfterMs(err, attempt) {
+  const header = err.response?.headers?.["retry-after"];
+  if (header) {
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000;
+  }
+  // Default GBP "requests per minute" buckets refill slowly — back off hard.
+  return Math.min(60_000, 2_000 * 2 ** attempt);
+}
+
+// Do not retry 429 by default — unapproved GBP projects have tiny RPM; retries burn the bucket faster.
+async function gbpRequest(client, config, { retries = 0 } = {}) {
   const accessToken = client.credentials.access_token;
+  let lastErr;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await axios({
+        ...config,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+          ...(config.headers || {}),
+        },
+        timeout: 25_000,
+      });
+      return res.data;
+    } catch (err) {
+      lastErr = err;
+      const status = err.response?.status;
+      const googleBody = err.response?.data;
+      const detail =
+        googleBody?.error?.message ||
+        googleBody?.message ||
+        err.message;
+
+      console.error("GBP API request failed:", {
+        url: config.url,
+        status,
+        attempt,
+        detail,
+        googleError: googleBody?.error || googleBody,
+      });
+
+      // Only retry transient 5xx — never burn quota with 429 loops.
+      if (status >= 500 && status < 600 && attempt < retries) {
+        await sleep(retryAfterMs(err, attempt));
+        continue;
+      }
+
+      if (status === 401) {
+        throw new GbpAuthError(
+          "Google authorization expired. Please reconnect your Business Profile."
+        );
+      }
+
+      if (status === 403) {
+        throw new GbpApiError(
+          detail?.includes("has not been used") || detail?.includes("disabled")
+            ? `${detail} Enable "My Business Account Management API", "My Business Business Information API", and "Google My Business API" in Google Cloud Console, then request GBP API access if required.`
+            : `Google Business Profile access denied (403): ${detail}. Usually this means (1) the GBP APIs are not enabled for your Cloud project, (2) Google has not approved GBP API access for this project, or (3) this Google account does not manage a Business Profile.`,
+          403,
+          googleBody?.error || null
+        );
+      }
+
+      if (status === 429) {
+        throw new GbpApiError(
+          "Google Business Profile API quota exceeded. Until Google approves Business Profile API access for this Cloud project, limits stay extremely low. Do not spam Retry — wait 5–10 minutes. Complete “Request access to the APIs” on Google’s GBP prerequisites page (organization alone is not enough). After approval, request a quota increase.",
+          429,
+          googleBody?.error || null
+        );
+      }
+
+      throw new GbpApiError(detail || "Google Business Profile request failed.", status || 502);
+    }
+  }
+
+  throw new GbpApiError(lastErr?.message || "Google Business Profile request failed.");
+}
+
+/** In-memory cooldown so rapid “Retry load locations” clicks don’t keep hitting Google. */
+const locationFetchCooldownUntil = new Map();
+const LOCATION_FETCH_COOLDOWN_MS = 60_000;
+
+export async function fetchAndStoreAccountsAndLocationsGuarded(userId) {
+  const key = String(userId);
+  const until = locationFetchCooldownUntil.get(key) || 0;
+  const now = Date.now();
+  if (now < until) {
+    const waitSec = Math.ceil((until - now) / 1000);
+    throw new GbpApiError(
+      `Please wait ${waitSec}s before loading locations again (protects Google’s per-minute quota).`,
+      429
+    );
+  }
+  locationFetchCooldownUntil.set(key, now + LOCATION_FETCH_COOLDOWN_MS);
   try {
-    const res = await axios({
-      ...config,
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-        ...(config.headers || {}),
-      },
-      timeout: 25_000,
-    });
-    return res.data;
+    return await fetchAndStoreAccountsAndLocations(userId);
   } catch (err) {
-    const status = err.response?.status;
-    const googleBody = err.response?.data;
-    const detail =
-      googleBody?.error?.message ||
-      googleBody?.message ||
-      err.message;
-
-    console.error("GBP API request failed:", {
-      url: config.url,
-      status,
-      detail,
-      googleError: googleBody?.error || googleBody,
-    });
-
-    if (status === 401) {
-      throw new GbpAuthError(
-        "Google authorization expired. Please reconnect your Business Profile."
-      );
+    // On hard quota failures, extend cooldown so users don’t keep exhausting the bucket.
+    if (err?.statusCode === 429) {
+      locationFetchCooldownUntil.set(key, Date.now() + 5 * 60_000);
     }
-
-    if (status === 403) {
-      throw new GbpApiError(
-        detail?.includes("has not been used") || detail?.includes("disabled")
-          ? `${detail} Enable "My Business Account Management API", "My Business Business Information API", and "Google My Business API" in Google Cloud Console, then request GBP API access if required.`
-          : `Google Business Profile access denied (403): ${detail}. Usually this means (1) the GBP APIs are not enabled for your Cloud project, (2) Google has not approved GBP API access for this project, or (3) this Google account does not manage a Business Profile.`,
-        403,
-        googleBody?.error || null
-      );
-    }
-
-    throw new GbpApiError(detail || "Google Business Profile request failed.", status || 502);
+    throw err;
   }
 }
 
@@ -214,9 +276,13 @@ export async function fetchAndStoreAccountsAndLocations(userId) {
     primary.accountName || primary.organizationInfo?.registeredDomain || "Business account";
 
   const locations = [];
-  for (const account of accounts) {
+  for (let i = 0; i < accounts.length; i++) {
+    const account = accounts[i];
     const accountId = String(account.name || "").replace(/^accounts\//, "");
     if (!accountId) continue;
+
+    // Space calls — Account Management / Business Information default RPM is very low.
+    if (i > 0) await sleep(1200);
 
     try {
       const locationsData = await gbpRequest(client, {
@@ -239,7 +305,7 @@ export async function fetchAndStoreAccountsAndLocations(userId) {
     } catch (err) {
       // Keep trying other accounts; surface last failure if none found
       console.warn(`GBP locations fetch failed for account ${accountId}:`, err.message);
-      if (!locations.length && accounts.indexOf(account) === accounts.length - 1) {
+      if (!locations.length && i === accounts.length - 1) {
         throw err;
       }
     }

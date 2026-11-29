@@ -34,6 +34,18 @@ const googleBusinessConnectionSchema = new mongoose.Schema(
     lastError: { type: String, default: "" },
     connectedAt: { type: Date, default: Date.now },
     lastSyncAt: { type: Date, default: null },
+    /** Auto-post AI replies to unreplied Google reviews that match star rules. */
+    autoReply: {
+      enabled: { type: Boolean, default: false },
+      /** Inclusive star range (default: only 4–5★ for safety). */
+      minStars: { type: Number, min: 1, max: 5, default: 4 },
+      maxStars: { type: Number, min: 1, max: 5, default: 5 },
+      /** Wait this long after the review is created before auto-posting. */
+      delayMinutes: { type: Number, min: 0, max: 10080, default: 60 },
+      lastRunAt: { type: Date, default: null },
+      lastError: { type: String, default: "" },
+      repliedCount: { type: Number, default: 0 },
+    },
   },
   { timestamps: true }
 );

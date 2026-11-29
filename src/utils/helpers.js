@@ -60,7 +60,7 @@ const DEFAULT_PRICING = {
 
 // Live objects: mutated in place by applyPricingConfig so existing imports stay current.
 const PLAN_PRICES = {};      // Razorpay (INR, paise)
-const PLAN_PRICES_USD = {};  // Lemon Squeezy (USD, cents)
+  const PLAN_PRICES_USD = {};  // Razorpay international (USD, cents); Lemon kept for mobile
 const SEAT_PRICE_MONTHLY = {};
 const teamSeats = { included: 1, max: 10 };
 

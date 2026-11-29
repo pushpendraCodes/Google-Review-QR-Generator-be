@@ -23,6 +23,7 @@ import adminRevenueRoutes from "./routes/admin/revenue.routes.js";
 import adminQRCodesRoutes from "./routes/admin/qrcodes.routes.js";
 import adminPlatformReviewsRoutes from "./routes/admin/platformReviews.routes.js";
 import adminSettingsRoutes from "./routes/admin/settings.routes.js";
+import adminEnquiriesRoutes from "./routes/admin/enquiries.routes.js";
 
 const app = express();
 
@@ -71,6 +72,7 @@ app.use("/api/admin/revenue", adminRevenueRoutes);
 app.use("/api/admin/qrCodes", adminQRCodesRoutes);
 app.use("/api/admin/platform-reviews", adminPlatformReviewsRoutes);
 app.use("/api/admin/settings", adminSettingsRoutes);
+app.use("/api/admin/enquiries", adminEnquiriesRoutes);
 
 
 

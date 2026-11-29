@@ -7,7 +7,8 @@
   "scripts": {
     "start": "nodemon server.js",
     "dev": "nodemon server.js",
-    "create-admin": "node scripts/create-admin.mjs"
+    "create-admin": "node scripts/create-admin.mjs",
+    "backup:db": "node scripts/run-mongo-backup.mjs"
   },
   "keywords": [],
   "author": "",

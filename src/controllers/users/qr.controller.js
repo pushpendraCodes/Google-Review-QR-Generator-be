@@ -623,15 +623,10 @@ export const scanRedirect = async (req, res) => {
 
     await ScanLog.create({ qrCode: qr._id, userAgent, ip: hashedIp, city, country });
 
-    // ── Smart redirect: active paid plan → landing page, else → Google Review ──
-    if (hasActivePaidPlan(owner)) {
-      // Redirect to branded landing page with AI review suggestions
-      const frontendUrl = process.env.FRONTEND_URL || "http://localhost:5173";
-      return res.redirect(302, `${frontendUrl}/review/${shortCode}`);
-    }
-
-    // Free or expired plan → direct Google review redirect
-    res.redirect(302, qr.reviewUrl);
+    // Serving QRs (free trial + paid) → branded landing with basic AI suggestions.
+    // Personalised AI (services/staff) stays Pro/Agency via the landing/profile gate.
+    const frontendUrl = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/$/, "");
+    return res.redirect(302, `${frontendUrl}/review/${shortCode}`);
   } catch (err) {
     console.error("Scan redirect error:", err.message);
     res.redirect(302, "https://google.com");
@@ -664,7 +659,8 @@ export const getLandingData = async (req, res) => {
       totalReviews: qr.totalReviews,
       reviewUrl: qr.reviewUrl,
       placeAddress: qr.placeAddress,
-      aiEnabled: hasActivePaidPlan(owner),
+      // Basic AI for free trial + all paid plans while the QR is serving.
+      aiEnabled: true,
       questions: profileEnabled(owner, qr.reviewProfile) ? buildQuestions(qr.reviewProfile) : null,
     };
 
@@ -696,12 +692,7 @@ export const generateAIReviews = async (req, res) => {
       .lean();
     if (!isQrServing(qr, owner)) return res.status(404).json({ message: "QR code not found." });
 
-    if (!hasActivePaidPlan(owner)) {
-      return res.status(403).json({
-        message: "AI review suggestions are not available for this business.",
-      });
-    }
-
+    // Basic AI suggestions: free trial + paid. Personalised path requires Pro/Agency profile.
     if (!profileEnabled(owner, qr.reviewProfile)) {
       const reviews = await generateReviewSuggestions({
         businessName: qr.businessName,

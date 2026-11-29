@@ -246,7 +246,7 @@ const sendEnquiryEmail = ({ name, email, phone, message }) => {
               </td>
               <td style="padding:10px 14px;background:#f9fafb;border-bottom:1px solid #e5e7eb;">
                 ${phone
-        ? `<a href="tel:+91${phone}" style="font-size:15px;color:#1D9E75;text-decoration:none;">+91 ${phone}</a>`
+        ? `<a href="tel:${String(phone).startsWith("+") ? phone : `+${phone}`}" style="font-size:15px;color:#1D9E75;text-decoration:none;">${phone}</a>`
         : `<span style="font-size:14px;color:#9ca3af;">Not provided</span>`
       }
               </td>
@@ -303,8 +303,8 @@ const sendPlanExpiringEmail = (to, { userName, plan, expiresAt, graceDays = 15 }
       <div style="background: #fef3cd; padding: 20px; border-radius: 10px; margin: 20px 0; border-left: 4px solid #f59e0b;">
         <p style="margin: 0; font-size: 15px; color: #92400e;">
           <strong>What happens after expiry?</strong><br/>
-          Your QR codes keep working for ${graceDays} days, without the branded landing page and AI review suggestions.
-          After that, every QR code stops working until you renew.
+          Your QR codes keep working for ${graceDays} days (landing page + basic AI still run).
+          After that, every QR code stops working until you renew — so keep collecting reviews without interruption.
         </p>
       </div>
       <p>Renew now to keep enjoying:</p>
@@ -534,6 +534,40 @@ const sendQrsPausedEmail = (to, { userName, count, reason, days, link }) => {
   return sendEmail({ to, subject: `Your review QR code${count === 1 ? " is" : "s are"} paused`, html });
 };
 
+/** Admin reply to a contact-form enquiry */
+const sendEnquiryReplyEmail = ({ to, name, subject, body, originalMessage }) => {
+  const safeBody = escapeHtml(body).replace(/\n/g, "<br/>");
+  const safeOriginal = originalMessage
+    ? escapeHtml(originalMessage).replace(/\n/g, "<br/>")
+    : "";
+
+  const html = baseLayout({
+    title: `Hi ${escapeHtml(name || "there")},`,
+    content: `
+      <p style="white-space:pre-wrap;">${safeBody}</p>
+      ${
+        safeOriginal
+          ? `
+        <hr style="border:none;border-top:1px solid #edf2f7;margin:28px 0;" />
+        <p style="font-size:13px;color:#94a3b8;margin-bottom:8px;">Your original message:</p>
+        <blockquote style="margin:0;padding:12px 16px;background:#f9fbfc;border-left:3px solid #1D9E75;color:#64748b;font-size:14px;">
+          ${safeOriginal}
+        </blockquote>
+      `
+          : ""
+      }
+      <p style="margin-top:28px;">— The ReviewQR team</p>
+    `,
+    footerText: "You're receiving this because you contacted us via getreviewqr.com.",
+  });
+
+  return sendEmail({
+    to,
+    subject: subject || "Re: Your enquiry on getreviewqr.com",
+    html,
+  });
+};
+
 export {
   sendQrsPausedEmail,
   sendQrsStoppingEmail,
@@ -547,6 +581,7 @@ export {
   sendOtpEmail,
   sendWeeklyReportEmail,
   sendEnquiryEmail,
+  sendEnquiryReplyEmail,
   sendWelcomeEmail,
   sendQrTipsEmail,
   sendInactivityReminderEmail,
