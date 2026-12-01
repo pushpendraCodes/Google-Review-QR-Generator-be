@@ -29,7 +29,16 @@ import {
 } from "../../config/standee.js";
 import { qrScope, invalidateQrCaches } from "../../services/team.service.js";
 import { notifyOwnerOfStaffAction } from "../../services/agencyNotify.service.js";
-import { STOP_FIELDS, isQrPaused, planGraceInfo, qrStopBlock, startFreeTrialIfNeeded, syncPlanPause } from "../../services/planGrace.service.js";
+import {
+  STOP_FIELDS,
+  FREE_TRIAL_DAYS,
+  isQrPaused,
+  planGraceInfo,
+  planLapsedAt,
+  qrStopBlock,
+  startFreeTrialIfNeeded,
+  syncPlanPause,
+} from "../../services/planGrace.service.js";
 
 import mongoose from "mongoose";
 
@@ -41,18 +50,35 @@ const RECENT_REVIEWS_KEPT = 15;
 /** False when the QR was stopped by its owner, or its Free period / plan grace is over. */
 const isQrServing = (qr, owner) => qr.isActive !== false && !isQrPaused(qr, owner);
 
-const pausedQrPage = (businessName) => `
+/**
+ * Shown when a Free trial or expired-plan grace ends.
+ * Upgrade CTA for the business owner — not the old "tell the staff" agency copy.
+ */
+const pausedQrPage = (businessName, { reason = "trial" } = {}) => {
+  const pricingUrl = `${(process.env.FRONTEND_URL || "https://www.getreviewqr.com").replace(/\/$/, "")}/pricing`;
+  const headline = reason === "lapsed" ? "Plan expired" : "Free trial ended";
+  const detail =
+    reason === "lapsed"
+      ? `The review link for <strong>${escapeHtml(businessName || "this business")}</strong> is paused because the ReviewQR plan expired.`
+      : `The review link for <strong>${escapeHtml(businessName || "this business")}</strong> is paused because the ${FREE_TRIAL_DAYS}-day free trial has ended.`;
+
+  return `
         <html>
-          <head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Temporarily unavailable</title></head>
-          <body style="font-family: sans-serif; text-align: center; padding: 2rem; background: #f9f9f9;">
-            <div style="background: white; padding: 2rem; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 400px; margin: 2rem auto;">
-              <h2 style="color: #b45309; margin-top: 0;">Temporarily unavailable</h2>
-              <p style="color: #555; line-height: 1.5;">The review link for <strong>${escapeHtml(businessName || "this business")}</strong> is paused right now.</p>
-              <p style="color: #555; line-height: 1.5;">Please let the staff know, or try again later.</p>
+          <head><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(headline)}</title></head>
+          <body style="font-family: sans-serif; text-align: center; padding: 2rem; background: #f4f7f4;">
+            <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); max-width: 420px; margin: 2rem auto;">
+              <h2 style="color: #1A6B45; margin-top: 0;">${escapeHtml(headline)}</h2>
+              <p style="color: #555; line-height: 1.6;">${detail}</p>
+              <p style="color: #374151; line-height: 1.6; font-weight: 600;">To continue collecting Google reviews, upgrade to a plan.</p>
+              <a href="${pricingUrl}" style="display:inline-block;margin-top:8px;padding:12px 22px;background:#1D9E75;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">
+                Upgrade plan
+              </a>
+              <p style="color: #9ca3af; font-size: 13px; margin-top: 20px; line-height: 1.5;">Business owner? Sign in and upgrade — your QR starts working again instantly.</p>
             </div>
           </body>
         </html>
       `;
+};
 
 /** Logos are only ever hosted on our Cloudinary account; never store arbitrary URLs. */
 const isUploadedLogoUrl = (value) => {
@@ -598,7 +624,10 @@ export const scanRedirect = async (req, res) => {
       // Stop date passed or plan renewed since the last hourly sync: apply it now
       syncPlanPause(owner).catch((err) => console.error("Plan pause sync failed:", err.message));
     }
-    if (stopped) return res.status(503).send(pausedQrPage(qr.businessName));
+    if (stopped) {
+      const reason = planLapsedAt(owner) ? "lapsed" : "trial";
+      return res.status(503).send(pausedQrPage(qr.businessName, { reason }));
+    }
 
     // Increment scan count (fire-and-forget)
     QRCode.findByIdAndUpdate(qr._id, { $inc: { scanCount: 1 } }).exec();
