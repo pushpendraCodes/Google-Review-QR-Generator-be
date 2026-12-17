@@ -722,11 +722,13 @@ export const generateAIReviews = async (req, res) => {
     if (!isQrServing(qr, owner)) return res.status(404).json({ message: "QR code not found." });
 
     // Basic AI suggestions: free trial + paid. Personalised path requires Pro/Agency profile.
+    const basicCacheKey = `ai:basic:${qr._id}`;
     if (!profileEnabled(owner, qr.reviewProfile)) {
       const reviews = await generateReviewSuggestions({
         businessName: qr.businessName,
         businessType: owner.businessType || "",
         rating: qr.placeRating,
+        cacheKey: basicCacheKey,
       });
       return res.json({ success: true, reviews, personalised: false });
     }
@@ -740,6 +742,7 @@ export const generateAIReviews = async (req, res) => {
       profile: qr.reviewProfile,
       answers: validateAnswers(qr.reviewProfile, answers && typeof answers === "object" ? answers : {}),
       recent: recent.slice(0, 6),
+      cacheKey: basicCacheKey,
     });
     await setCache(recentKey, [...reviews, ...recent].slice(0, RECENT_REVIEWS_KEPT), 7 * 24 * 3600);
 

@@ -3,7 +3,7 @@ import QRCode from "../../models/QRCode.js";
 import ScanLog from "../../models/ScanLog.js";
 import User from "../../models/User.js";
 import { delCache } from "../../utils/cache.js";
-import { hasProfile } from "../../services/reviewProfile.service.js";
+import { hasProfile, sanitizeProfile } from "../../services/reviewProfile.service.js";
 
 const PLANS = ["free", "starter", "pro", "agency"];
 const SORTS = {
@@ -319,5 +319,36 @@ export const setQRActive = async (req, res) => {
   } catch (err) {
     console.error("Admin setQRActive error:", err);
     return res.status(500).json({ message: "Internal server error" });
+  }
+};
+
+/**
+ * PUT /api/admin/qrcodes/:id/review-profile
+ * Body: category, description, services, highlights, staff, tone, languages
+ */
+export const updateReviewProfile = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: "QR code not found" });
+    }
+
+    const qr = await QRCode.findById(req.params.id);
+    if (!qr) return res.status(404).json({ message: "QR code not found" });
+
+    qr.reviewProfile = { ...sanitizeProfile(req.body || {}), updatedAt: new Date() };
+    await qr.save();
+    await Promise.all([
+      delCache(`qr:scan:${qr.shortCode}`),
+      delCache(`qr:landing:${qr.shortCode}`),
+      delCache(`ai:recent:${qr._id}`),
+    ]);
+
+    return res.json({
+      message: "AI review profile saved",
+      reviewProfile: qr.reviewProfile,
+    });
+  } catch (err) {
+    console.error("Admin updateReviewProfile error:", err);
+    return res.status(500).json({ message: "Failed to save AI review profile" });
   }
 };

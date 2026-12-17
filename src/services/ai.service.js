@@ -2,64 +2,50 @@ import { getCache, setCache } from "../utils/cache.js";
 import { LANGUAGE_RULES } from "../config/reviewLanguages.js";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
-const DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash";
-const OPENROUTER_FALLBACK_MODELS = [
-  "google/gemini-2.5-flash",
-  "google/gemini-2.0-flash-exp:free",
-  "openai/gpt-4o-mini",
-];
 const GEMINI_FALLBACK_MODELS = [
+  "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
   "gemini-2.5-flash",
-  "gemini-1.5-flash",
 ];
+const MAX_OUTPUT_TOKENS = 800;
+const BASIC_REVIEW_CACHE_SECONDS = 24 * 3600;
 
 const env = (name) => (process.env[name] || "").trim();
 
 /**
  * Generate 3 AI-powered review suggestions for a business.
  *
- * Prefers OpenRouter (OPENROUTER_API_KEY), then Gemini (GEMINI_API_KEY),
- * then template-based reviews.
+ * Uses Gemini (GEMINI_API_KEY), then template-based reviews.
  *
  * @param {{ businessName: string, businessType?: string, rating?: number }} opts
  * @returns {Promise<string[]>} Array of 3 review text suggestions
  */
-async function generateReviewSuggestions({ businessName, businessType = "", rating = 5 }) {
-  const { reviews } = await generateReviews({ businessName, businessType, rating });
+async function generateReviewSuggestions({ businessName, businessType = "", rating = 5, cacheKey = "" }) {
+  if (cacheKey) {
+    const cached = await getCache(cacheKey);
+    if (Array.isArray(cached) && cached.length >= 3 && !isFallbackReviewSet(businessName, cached)) {
+      return pickRandomReviews(cached, 3);
+    }
+  }
+
+  const { reviews, source } = await generateReviews({ businessName, businessType, rating });
   const uniqueReviews = [...new Set((reviews || []).map((r) => String(r).trim()).filter(Boolean))];
+  if (cacheKey && source === "gemini" && uniqueReviews.length >= 3) {
+    await setCache(cacheKey, uniqueReviews, BASIC_REVIEW_CACHE_SECONDS);
+  }
 
   return pickRandomReviews(uniqueReviews, 3);
 }
 
 async function generateReviews(opts) {
   const { businessName } = opts;
-  const openRouterKey = env("OPENROUTER_API_KEY");
   const geminiKey = env("GEMINI_API_KEY");
-
-  if (openRouterKey) {
-    try {
-      return { reviews: await generateWithOpenRouter(opts, openRouterKey), source: "openrouter" };
-    } catch (err) {
-      console.error("OpenRouter API failed:", err.message);
-      if (geminiKey) {
-        try {
-          return { reviews: await generateWithGemini(opts, geminiKey), source: "gemini" };
-        } catch (geminiErr) {
-          console.error("Gemini API failed, using fallback templates:", geminiErr.message);
-        }
-      }
-      return { reviews: generateFallbackReviews(businessName), source: "fallback" };
-    }
-  }
 
   if (geminiKey) {
     try {
       return { reviews: await generateWithGemini(opts, geminiKey), source: "gemini" };
     } catch (err) {
       console.error("Gemini API failed, using fallback templates:", err.message);
-      return { reviews: generateFallbackReviews(businessName), source: "fallback" };
     }
   }
 
@@ -82,36 +68,38 @@ IMPORTANT: Return ONLY a valid JSON array of 6 strings. No markdown, no explanat
 }
 
 function parseReviewArray(text, source) {
-  const jsonMatch = String(text || "").match(/\[[\s\S]*\]/);
+  const cleaned = String(text || "")
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  const jsonMatch = cleaned.match(/\[[\s\S]*\]/);
   if (!jsonMatch) {
     throw new Error(`Could not parse ${source} response as JSON array`);
   }
 
-  const parsed = JSON.parse(jsonMatch[0]);
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonMatch[0]);
+  } catch {
+    throw new Error(`Could not parse ${source} response as JSON array`);
+  }
   if (!Array.isArray(parsed) || parsed.length < 3) {
     throw new Error(`${source} returned less than 3 reviews`);
   }
 
   return parsed
+    .map((item) => (typeof item === "string" ? item : item?.text || item?.review || ""))
     .map((item) => String(item).trim())
     .filter(Boolean)
     .slice(0, 12);
-}
-
-async function generateWithOpenRouter({ businessName, businessType, rating }, apiKey) {
-  const prompt = buildPrompt({ businessName, businessType, rating });
-  const text = await generateTextWithOpenRouter(prompt, apiKey, {
-    temperature: 0.9,
-    maxTokens: 400,
-  });
-  return parseReviewArray(text, "OpenRouter");
 }
 
 async function generateWithGemini({ businessName, businessType, rating }, apiKey) {
   const prompt = buildPrompt({ businessName, businessType, rating });
   const text = await generateTextWithGemini(prompt, apiKey, {
     temperature: 0.9,
-    maxTokens: 300,
+    maxTokens: MAX_OUTPUT_TOKENS,
+    json: true,
   });
   return parseReviewArray(text, "Gemini");
 }
@@ -200,16 +188,16 @@ Return ONLY a valid JSON array of 3 strings, nothing else.`;
  * 3 reviews (short, medium, detailed) built from the owner's profile and the
  * customer's validated answers. Falls back to generic suggestions on AI failure.
  */
-async function generatePersonalisedReviews({ businessName, businessType = "", profile, answers, recent = [] }) {
+async function generatePersonalisedReviews({ businessName, businessType = "", profile, answers, recent = [], cacheKey = "" }) {
   const prompt = buildPersonalisedPrompt({ businessName, profile, answers, recent });
   try {
-    const text = await generateTextWithAi(prompt, answers.language === "en" ? 700 : 1400, 0.95);
+    const text = await generateTextWithAi(prompt, MAX_OUTPUT_TOKENS, 0.95);
     const reviews = parseReviewArray(text, "AI").slice(0, 3);
     if (reviews.length === 3) return reviews;
   } catch (err) {
     console.error("Personalised review generation failed:", err.message);
   }
-  return generateReviewSuggestions({ businessName, businessType });
+  return generateReviewSuggestions({ businessName, businessType, cacheKey });
 }
 
 /** AI-drafted profile from Google data, for the owner to edit before saving. */
@@ -256,76 +244,9 @@ Write ONE professional, warm owner reply (2-4 sentences). Thank the customer, ad
 }
 
 async function generateTextWithAi(prompt, maxTokens = 280, temperature = 0.7) {
-  const openRouterKey = env("OPENROUTER_API_KEY");
   const geminiKey = env("GEMINI_API_KEY");
-
-  if (openRouterKey) {
-    try {
-      return await generateTextWithOpenRouter(prompt, openRouterKey, {
-        temperature,
-        maxTokens,
-      });
-    } catch (err) {
-      console.error("OpenRouter request failed:", err.message);
-      if (!geminiKey) throw err;
-    }
-  }
-
-  if (geminiKey) {
-    return generateTextWithGemini(prompt, geminiKey, {
-      temperature,
-      maxTokens,
-    });
-  }
-
-  throw new Error("AI is not configured. Set OPENROUTER_API_KEY or GEMINI_API_KEY.");
-}
-
-function openRouterModelsToTry() {
-  const custom = env("OPENROUTER_MODEL");
-  const all = custom
-    ? [custom, ...OPENROUTER_FALLBACK_MODELS]
-    : OPENROUTER_FALLBACK_MODELS;
-  return [...new Set(all.filter(Boolean))];
-}
-
-async function generateTextWithOpenRouter(prompt, apiKey, { temperature, maxTokens }) {
-  const siteUrl = env("FRONTEND_URL") || "https://www.getreviewqr.com";
-  const models = openRouterModelsToTry();
-  let lastError = null;
-
-  for (const model of models) {
-    const response = await fetch(OPENROUTER_API_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": siteUrl,
-        "X-Title": "ReviewQR",
-      },
-      body: JSON.stringify({
-        model,
-        temperature,
-        max_tokens: maxTokens,
-        messages: [{ role: "user", content: prompt }],
-      }),
-    });
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      lastError = `OpenRouter (${model}) ${response.status}: ${errorBody}`;
-      // 404 model-not-found: try next candidate
-      if (response.status === 404) continue;
-      throw new Error(lastError);
-    }
-
-    const data = await response.json();
-    const text = String(data.choices?.[0]?.message?.content || "").trim();
-    if (text) return text;
-    lastError = `OpenRouter (${model}) returned empty content`;
-  }
-
-  throw new Error(lastError || "OpenRouter failed for all configured models.");
+  if (!geminiKey) throw new Error("AI is not configured. Set GEMINI_API_KEY.");
+  return generateTextWithGemini(prompt, geminiKey, { temperature, maxTokens });
 }
 
 function geminiModelsToTry() {
@@ -334,32 +255,47 @@ function geminiModelsToTry() {
   return [...new Set(all.filter(Boolean))];
 }
 
-async function generateTextWithGemini(prompt, apiKey, { temperature, maxTokens }) {
+/** Skip Gemini "thinking" parts. The review JSON is in a later part. */
+function extractGeminiText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const visible = parts.filter((part) => part && !part.thought && part.text);
+  const chosen = visible.length ? visible : parts.filter((part) => part?.text);
+  return chosen.map((part) => String(part.text).trim()).filter(Boolean).join("\n").trim();
+}
+
+async function generateTextWithGemini(prompt, apiKey, { temperature, maxTokens, json = false }) {
   const models = geminiModelsToTry();
+  const limit = Math.min(MAX_OUTPUT_TOKENS, Math.max(64, maxTokens || MAX_OUTPUT_TOKENS));
   let lastError = null;
 
   for (const model of models) {
-    const response = await fetch(`${GEMINI_API_BASE}/${model}:generateContent?key=${apiKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature, maxOutputTokens: maxTokens },
-      }),
-    });
+    for (const asJson of json ? [true, false] : [false]) {
+      const generationConfig = { temperature, maxOutputTokens: limit };
+      if (asJson) generationConfig.responseMimeType = "application/json";
 
-    if (!response.ok) {
-      const errorBody = await response.text();
-      lastError = `Gemini (${model}) ${response.status}: ${errorBody}`;
-      // 404 model-not-found: try next model
-      if (response.status === 404) continue;
-      throw new Error(lastError);
+      const response = await fetch(`${GEMINI_API_BASE}/${model}:generateContent?key=${apiKey}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig,
+        }),
+      });
+
+      if (!response.ok) {
+        const errorBody = await response.text();
+        lastError = `Gemini (${model}) ${response.status}: ${errorBody}`;
+        if (response.status === 404) break;
+        if (asJson && response.status === 400) continue;
+        throw new Error(lastError);
+      }
+
+      const data = await response.json();
+      const text = extractGeminiText(data);
+      if (text) return text;
+      lastError = `Gemini (${model}) returned empty content`;
+      break;
     }
-
-    const data = await response.json();
-    const text = String(data.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
-    if (text) return text;
-    lastError = `Gemini (${model}) returned empty content`;
   }
 
   throw new Error(lastError || "Gemini failed for all configured models.");
@@ -392,7 +328,7 @@ async function generateOwnerReplySuggestion({
         : `Thank you for your feedback, ${reviewerName || "there"}. We're sorry your experience at ${businessName} wasn't what you expected. Please contact us directly so we can make this right.`;
   }
 
-  await setCache(cacheKey, reply, 1800);
+  await setCache(cacheKey, reply, BASIC_REVIEW_CACHE_SECONDS);
   return reply;
 }
 
